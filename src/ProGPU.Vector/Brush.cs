@@ -422,6 +422,28 @@ public class Pen
         };
     }
 
+    /// <summary>
+    /// Snapshots stroke state with a different thickness while sharing the immutable
+    /// dash storage without cloning.
+    /// </summary>
+    public Pen WithThickness(float thickness)
+    {
+        return new Pen(Brush)
+        {
+            Thickness = thickness,
+            LineJoin = LineJoin,
+            MiterLimit = MiterLimit,
+            ClipMiterAtLimit = ClipMiterAtLimit,
+            UseWpfJoinSemantics = UseWpfJoinSemantics,
+            StartLineCap = StartLineCap,
+            EndLineCap = EndLineCap,
+            DashCap = DashCap,
+            StrokeTransformMode = StrokeTransformMode,
+            DashOffset = DashOffset,
+            _dashArray = _dashArray
+        };
+    }
+
     public Pen(
         Brush brush,
         float thickness = 1.0f,

@@ -557,6 +557,25 @@ public unsafe class ComputeAccelerator : IDisposable
             "Sharp Shadow Params Buffer");
     }
 
+    /// <summary>
+    /// Precompiles the horizontal or vertical drop-shadow blur compute pipeline into the supplied
+    /// <see cref="RenderPipelineCache"/> so first-open shadowed popups hit the device pipeline cache.
+    /// </summary>
+    public static void PrewarmShadowBlurPipeline(RenderPipelineCache cache, bool vertical)
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        if (!vertical)
+        {
+            var shShadowBlurH = cache.GetOrCreateShader("ShadowBlurH", ComputeShaders.ShadowBlurHorizontal, "ShadowBlurHShader");
+            _ = cache.GetOrCreateComputePipeline("ShadowBlurH", shShadowBlurH);
+        }
+        else
+        {
+            var shShadowBlurV = cache.GetOrCreateShader("ShadowBlurV", ComputeShaders.ShadowBlurVertical, "ShadowBlurVShader");
+            _ = cache.GetOrCreateComputePipeline("ShadowBlurV", shShadowBlurV);
+        }
+    }
+
     private void EnsureShadowBlurResources()
     {
         if (_shadowBlurHorizPipeline != null)

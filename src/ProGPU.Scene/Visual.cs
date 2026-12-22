@@ -1220,17 +1220,23 @@ public class ContainerVisual : Visual
 
     public void ClearChildren()
     {
+        bool removedAny = false;
         lock (_childrenLock)
         {
-            if (_children != null)
+            if (_children != null && _children.Count > 0)
             {
                 for (var i = 0; i < _children.Count; i++)
                 {
                     _children[i].Parent = null;
                 }
                 _children.Clear();
+                removedAny = true;
             }
             _topmostChildCount = 0;
+        }
+        if (!removedAny)
+        {
+            return;
         }
         InvalidateTreeVersion();
         Invalidate();

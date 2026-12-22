@@ -1072,6 +1072,7 @@ public unsafe partial class Compositor : IDisposable
     private readonly WgpuDeviceIdentity _deviceIdentity;
     private readonly GpuImageSamplingPath _imageSamplingPath;
     private readonly RenderPipelineCache _pipelineCache;
+    private RenderPipelineCache? _prewarmPipelineCache;
     private readonly GlyphAtlas _atlas;
     private readonly PathAtlas _pathAtlas;
     private WgpuBindGroupLayoutLease _vectorUniformBindGroupLayoutLease = null!;
@@ -1448,8 +1449,15 @@ public unsafe partial class Compositor : IDisposable
     private GpuBuffer _textStylesStorageBuffer;
     private GpuBuffer _gradientStopsStorageBuffer;
     private ulong _frameNumber = 0;
+    private readonly record struct CompiledRenderBundleSegment(
+        uint ScissorX,
+        uint ScissorY,
+        uint ScissorWidth,
+        uint ScissorHeight,
+        IntPtr BundlePtr);
+
     private bool _compiledSceneReusable;
-    private RenderBundle* _compiledRenderBundle;
+    private readonly List<CompiledRenderBundleSegment> _compiledRenderBundleSegments = new();
     private int _compiledRenderBundleDrawCallCount;
     private string _compiledSceneCacheStateReason = "No compiled scene";
     private string? _currentSceneCacheMissReason;
@@ -1471,6 +1479,8 @@ public unsafe partial class Compositor : IDisposable
     private Matrix4x4 _compiledSceneGpuTransformsCameraView;
     private bool _compiledSceneContainsDrawingVisual;
     private readonly List<CompiledVisualVersion> _compiledEmbeddedVisuals = new();
+    private readonly List<(GpuTexture Texture, ulong ViewGeneration)> _compiledSceneTextures = new();
+    private readonly List<CachedBindGroup> _compiledRenderBundleBindGroups = new();
     private readonly List<CompiledVisualVersion> _embeddedVisualsInFrame = new();
     private readonly Action<Visual> _sourceHitTestEmbeddedVisualObserver;
     private readonly HashSet<Visual> _embeddedVisualsBeingCompiled = new();
@@ -3647,15 +3657,12 @@ DynamicBufferUploadComplete:
 SceneStateUploadComplete:
         ReleaseIdleRasterPresentationTexture();
         RefreshAtlasBindGroupsIfNeeded();
-        if (_compiledRenderBundle == null &&
+        if (_compiledRenderBundleSegments.Count == 0 &&
             _compiledSceneReusable &&
-            TryCreateCompiledRenderBundle(
+            TryCreateCompiledRenderBundles(
                 renderWidth,
-                renderHeight,
-                out var compiledRenderBundle))
+                renderHeight))
         {
-            _compiledRenderBundle = compiledRenderBundle;
-            _compiledRenderBundleDrawCallCount = _drawCalls.Count;
             renderBundleRecorded = true;
         }
         long uploadStopped =
@@ -3728,26 +3735,58 @@ SceneStateUploadComplete:
         byte? currentVectorPipelineKind = null;
 
         var drawCallCount = _drawCalls.Count;
-        if (_compiledRenderBundle != null)
+        if (_compiledRenderBundleSegments.Count > 0)
         {
-            _context.Api.RenderPassEncoderSetScissorRect(
-                pass,
-                CurrentCanvasPixelXUInt,
-                CurrentCanvasPixelYUInt,
-                CurrentCanvasPixelWidthUInt,
-                CurrentCanvasPixelHeightUInt);
-            var bundle = _compiledRenderBundle;
-            ((IWebGpuRenderBundleApi)_context.Api)
-                .RenderPassEncoderExecuteBundles(pass, 1, &bundle);
+            var bundleApi = (IWebGpuRenderBundleApi)_context.Api;
+            for (int segIndex = 0; segIndex < _compiledRenderBundleSegments.Count; segIndex++)
+            {
+                var seg = _compiledRenderBundleSegments[segIndex];
+                _context.Api.RenderPassEncoderSetScissorRect(
+                    pass,
+                    seg.ScissorX,
+                    seg.ScissorY,
+                    seg.ScissorWidth,
+                    seg.ScissorHeight);
+                var bundle = (RenderBundle*)seg.BundlePtr;
+                bundleApi.RenderPassEncoderExecuteBundles(pass, 1, &bundle);
+            }
         }
         else
         {
+            bool hasActiveScissor = false;
+            uint activeScissorX = 0, activeScissorY = 0, activeScissorW = 0, activeScissorH = 0;
+            Silk.NET.WebGPU.Buffer* boundVertexBuffer = null;
+            ulong boundVertexOffset = 0, boundVertexSize = 0;
+            Silk.NET.WebGPU.Buffer* boundIndexBuffer = null;
+            RenderPipeline* currentTexturePipeline = null;
+            BindGroup* currentTextureBindGroup1 = null;
+
             for (var drawCallIndex = 0; drawCallIndex < drawCallCount; drawCallIndex++)
             {
                 var dc = _drawCalls[drawCallIndex];
-                if (!ApplyDrawCallScissor(pass, dc, useRenderTargetViewport: true))
+                if (!TryResolveDrawCallScissor(
+                        dc,
+                        useRenderTargetViewport: true,
+                        out uint sx,
+                        out uint sy,
+                        out uint sw,
+                        out uint sh))
                 {
                     continue;
+                }
+
+                if (!hasActiveScissor ||
+                    sx != activeScissorX ||
+                    sy != activeScissorY ||
+                    sw != activeScissorW ||
+                    sh != activeScissorH)
+                {
+                    _context.Api.RenderPassEncoderSetScissorRect(pass, sx, sy, sw, sh);
+                    hasActiveScissor = true;
+                    activeScissorX = sx;
+                    activeScissorY = sy;
+                    activeScissorW = sw;
+                    activeScissorH = sh;
                 }
 
                 if (dc.Type == DrawCallType.Vector)
@@ -3780,6 +3819,8 @@ SceneStateUploadComplete:
                     currentMaskBindGroup = maskBindGroup;
                     currentPipelineHasMask = hasMask;
                     currentVectorPipelineKind = vectorPipelineKind;
+                    currentTexturePipeline = null;
+                    currentTextureBindGroup1 = null;
                 }
                 else if (currentMaskBindGroup != maskBindGroup)
                 {
@@ -3788,8 +3829,19 @@ SceneStateUploadComplete:
                 }
 
                 var buffer = _vectorVertexBuffer.BufferPtr;
-                _context.Api.RenderPassEncoderSetVertexBuffer(pass, 0, buffer, 0, _vectorVertexBuffer.Size);
-                _context.Api.RenderPassEncoderSetIndexBuffer(pass, _vectorIndexBuffer.BufferPtr, IndexFormat.Uint32, 0, _vectorIndexBuffer.Size);
+                if (boundVertexBuffer != buffer || boundVertexOffset != 0 || boundVertexSize != _vectorVertexBuffer.Size)
+                {
+                    _context.Api.RenderPassEncoderSetVertexBuffer(pass, 0, buffer, 0, _vectorVertexBuffer.Size);
+                    boundVertexBuffer = buffer;
+                    boundVertexOffset = 0;
+                    boundVertexSize = _vectorVertexBuffer.Size;
+                }
+                var idxBuffer = _vectorIndexBuffer.BufferPtr;
+                if (boundIndexBuffer != idxBuffer)
+                {
+                    _context.Api.RenderPassEncoderSetIndexBuffer(pass, idxBuffer, IndexFormat.Uint32, 0, _vectorIndexBuffer.Size);
+                    boundIndexBuffer = idxBuffer;
+                }
                 _context.Api.RenderPassEncoderDrawIndexed(pass, dc.IndexCount, 1, dc.IndexStart, 0, 0);
             }
             else if (dc.Type == DrawCallType.Text)
@@ -3820,6 +3872,8 @@ SceneStateUploadComplete:
                     currentBlendMode = dc.BlendMode;
                     currentMaskBindGroup = maskBindGroup;
                     currentPipelineHasMask = hasMask;
+                    currentTexturePipeline = null;
+                    currentTextureBindGroup1 = null;
                 }
                 else if (currentMaskBindGroup != maskBindGroup)
                 {
@@ -3830,7 +3884,13 @@ SceneStateUploadComplete:
                 var buffer = _textVertexBuffer.BufferPtr;
                 var textVertexOffset = (ulong)dc.IndexStart * GlyphInstanceStride;
                 var textVertexSize = (ulong)dc.IndexCount * GlyphInstanceStride;
-                _context.Api.RenderPassEncoderSetVertexBuffer(pass, 0, buffer, textVertexOffset, textVertexSize);
+                if (boundVertexBuffer != buffer || boundVertexOffset != textVertexOffset || boundVertexSize != textVertexSize)
+                {
+                    _context.Api.RenderPassEncoderSetVertexBuffer(pass, 0, buffer, textVertexOffset, textVertexSize);
+                    boundVertexBuffer = buffer;
+                    boundVertexOffset = textVertexOffset;
+                    boundVertexSize = textVertexSize;
+                }
                 _context.Api.RenderPassEncoderDraw(pass, 6, dc.IndexCount, 0, 0);
             }
             else if (dc.Type == DrawCallType.HintedGlyphPaint)
@@ -3840,6 +3900,10 @@ SceneStateUploadComplete:
                 currentType = DrawCallType.HintedGlyphPaint;
                 currentMaskBindGroup = null;
                 currentPipelineHasMask = null;
+                boundVertexBuffer = null;
+                boundIndexBuffer = null;
+                currentTexturePipeline = null;
+                currentTextureBindGroup1 = null;
             }
             else if (dc.Type == DrawCallType.Texture && IsTextureBindable(dc.Texture))
             {
@@ -3853,15 +3917,35 @@ SceneStateUploadComplete:
                     hasMask: hasMask);
                 var maskBindGroup = GetDrawCallMaskBindGroup(dc, isOffscreen: false);
 
-                _context.Api.RenderPassEncoderSetPipeline(pass, activePipeline);
-                fixed (BindGroup** pGrp = &_textureUniformBindGroup)
+                bool switchedToTexture = currentType != DrawCallType.Texture;
+                if (switchedToTexture || currentTexturePipeline != activePipeline)
                 {
-                    _context.Api.RenderPassEncoderSetBindGroup(pass, 0, *pGrp, 0, null);
+                    _context.Api.RenderPassEncoderSetPipeline(pass, activePipeline);
+                    currentTexturePipeline = activePipeline;
+                }
+                if (switchedToTexture)
+                {
+                    fixed (BindGroup** pGrp = &_textureUniformBindGroup)
+                    {
+                        _context.Api.RenderPassEncoderSetBindGroup(pass, 0, *pGrp, 0, null);
+                    }
+                    currentTextureBindGroup1 = null;
                 }
                 var buffer = _textureVertexBuffer.BufferPtr;
-                _context.Api.RenderPassEncoderSetVertexBuffer(pass, 0, buffer, 0, _textureVertexBuffer.Size);
-                _context.Api.RenderPassEncoderSetIndexBuffer(pass, _textureIndexBuffer.BufferPtr, IndexFormat.Uint32, 0, _textureIndexBuffer.Size);
-                if (currentMaskBindGroup != maskBindGroup || currentType != DrawCallType.Texture || currentBlendMode != dc.BlendMode)
+                if (boundVertexBuffer != buffer || boundVertexOffset != 0 || boundVertexSize != _textureVertexBuffer.Size)
+                {
+                    _context.Api.RenderPassEncoderSetVertexBuffer(pass, 0, buffer, 0, _textureVertexBuffer.Size);
+                    boundVertexBuffer = buffer;
+                    boundVertexOffset = 0;
+                    boundVertexSize = _textureVertexBuffer.Size;
+                }
+                var idxBuffer = _textureIndexBuffer.BufferPtr;
+                if (boundIndexBuffer != idxBuffer)
+                {
+                    _context.Api.RenderPassEncoderSetIndexBuffer(pass, idxBuffer, IndexFormat.Uint32, 0, _textureIndexBuffer.Size);
+                    boundIndexBuffer = idxBuffer;
+                }
+                if (currentMaskBindGroup != maskBindGroup || switchedToTexture || currentBlendMode != dc.BlendMode)
                 {
                     _context.Api.RenderPassEncoderSetBindGroup(pass, 2, maskBindGroup, 0, null);
                     currentMaskBindGroup = maskBindGroup;
@@ -3881,7 +3965,11 @@ SceneStateUploadComplete:
                     _textureBindGroupLayout);
 
                 var bindGroup = (BindGroup*)cachedBg.BindGroupPtr;
-                _context.Api.RenderPassEncoderSetBindGroup(pass, 1, bindGroup, 0, null);
+                if (currentTextureBindGroup1 != bindGroup)
+                {
+                    _context.Api.RenderPassEncoderSetBindGroup(pass, 1, bindGroup, 0, null);
+                    currentTextureBindGroup1 = bindGroup;
+                }
                 _context.Api.RenderPassEncoderDrawIndexed(pass, dc.IndexCount, 1, dc.IndexStart, 0, 0);
             }
             else if (dc.Type == DrawCallType.StaticDxf && dc.StaticBuffer != null)
@@ -3895,16 +3983,28 @@ SceneStateUploadComplete:
                     dc.MaskBindGroupOverride,
                     dc.BlendMode);
                 currentType = DrawCallType.StaticDxf;
+                boundVertexBuffer = null;
+                boundIndexBuffer = null;
+                currentTexturePipeline = null;
+                currentTextureBindGroup1 = null;
             }
             else if (dc.Type == DrawCallType.ChartLine)
             {
                 RenderChartLine(pass, dc, isOffscreen: false);
                 currentType = DrawCallType.ChartLine;
+                boundVertexBuffer = null;
+                boundIndexBuffer = null;
+                currentTexturePipeline = null;
+                currentTextureBindGroup1 = null;
             }
             else if (dc.Type == DrawCallType.ChartScatter)
             {
                 RenderChartScatter(pass, dc, isOffscreen: false);
                 currentType = DrawCallType.ChartScatter;
+                boundVertexBuffer = null;
+                boundIndexBuffer = null;
+                currentTexturePipeline = null;
+                currentTextureBindGroup1 = null;
             }
             else if (dc.Type == DrawCallType.Extension)
             {
@@ -3947,10 +4047,16 @@ SceneStateUploadComplete:
                                 IndexFormat.Uint32,
                                 0,
                                 _vectorIndexBuffer.Size);
+                            boundVertexBuffer = _vectorVertexBuffer.BufferPtr;
+                            boundVertexOffset = 0;
+                            boundVertexSize = _vectorVertexBuffer.Size;
+                            boundIndexBuffer = _vectorIndexBuffer.BufferPtr;
                             currentType = DrawCallType.Vector;
                             currentBlendMode = dc.BlendMode;
                             currentPipelineHasMask = hasMask;
                             currentVectorPipelineKind = 0;
+                            currentTexturePipeline = null;
+                            currentTextureBindGroup1 = null;
                         }
 
                         if (selectedVectorPipeline || currentMaskBindGroup != maskBindGroup)
@@ -3969,6 +4075,10 @@ SceneStateUploadComplete:
                         var localDc = dc;
                         pipeline.Render(this, pass, isOffscreen: false, in localDc);
                         currentType = DrawCallType.Extension;
+                        boundVertexBuffer = null;
+                        boundIndexBuffer = null;
+                        currentTexturePipeline = null;
+                        currentTextureBindGroup1 = null;
                     }
                 }
                 }
@@ -4229,7 +4339,7 @@ SceneStateUploadComplete:
                 (_sceneUploadStagingBuffer?.AllocatedSize ?? 0U),
             SceneCacheHit = reuseCompiledScene,
             RenderBundleCacheHit = reuseCompiledScene &&
-                _compiledRenderBundle != null,
+                _compiledRenderBundleSegments.Count > 0,
             RenderBundleRecorded = renderBundleRecorded,
             RenderBundleDrawCallCount =
                 _compiledRenderBundleDrawCallCount,
@@ -4366,6 +4476,16 @@ SceneStateUploadComplete:
             }
         }
 
+        for (int i = 0; i < _compiledSceneTextures.Count; i++)
+        {
+            var entry = _compiledSceneTextures[i];
+            if (!IsTextureBindable(entry.Texture) ||
+                entry.Texture.ViewGeneration != entry.ViewGeneration)
+            {
+                return MissCompiledSceneCache("Draw call texture changed");
+            }
+        }
+
         return true;
     }
 
@@ -4405,6 +4525,7 @@ SceneStateUploadComplete:
             _compiledEmbeddedVisuals.Clear();
             _compiledLayerOwners.Clear();
             _compiledEffectOwners.Clear();
+            _compiledSceneTextures.Clear();
             return;
         }
 
@@ -4471,6 +4592,16 @@ SceneStateUploadComplete:
                         entry.Value));
             }
         }
+
+        _compiledSceneTextures.Clear();
+        for (int i = 0; i < _drawCalls.Count; i++)
+        {
+            var dc = _drawCalls[i];
+            if (dc.Type == DrawCallType.Texture && dc.Texture is { } tex)
+            {
+                _compiledSceneTextures.Add((tex, tex.ViewGeneration));
+            }
+        }
     }
 
     private void MarkCompiledSceneResourcesUsed()
@@ -4479,6 +4610,17 @@ SceneStateUploadComplete:
         for (int i = 0; i < _compiledLayerOwners.Count; i++)
         {
             _activeLayerTextureOwners.Add(_compiledLayerOwners[i].Visual);
+        }
+
+        if (_compiledRenderBundleBindGroups.Count > 0)
+        {
+            lock (_persistentTextureBindGroups)
+            {
+                for (int i = 0; i < _compiledRenderBundleBindGroups.Count; i++)
+                {
+                    _compiledRenderBundleBindGroups[i].LastUsedFrame = _frameNumber;
+                }
+            }
         }
     }
 
@@ -5629,6 +5771,16 @@ SceneStateUploadComplete:
                 ? PushVisualOpacityScope(node, globalTransform)
                 : VisualCompositeScope.None;
 
+        if (!Options.EnableGpuHitTesting &&
+            ActiveCompilationContext == null &&
+            _activeClipRect is { } currentActiveClip &&
+            (currentActiveClip.Width <= 0f || currentActiveClip.Height <= 0f))
+        {
+            PopVisualCompositeScope(node, visualScope);
+            node.IsDirty = false;
+            return;
+        }
+
         AddVisualHitTestBounds(node, globalTransform);
         bool compileLocalCommands = !IsLocalRenderOutsideActiveClip(node, globalTransform);
 
@@ -6628,21 +6780,7 @@ SceneStateUploadComplete:
                 return;
             }
 
-            command.Pen = new Pen(
-                transformedPenBrush!,
-                command.Pen.Thickness,
-                command.Pen.LineJoin,
-                command.Pen.MiterLimit,
-                command.Pen.StartLineCap,
-                command.Pen.EndLineCap,
-                command.Pen.DashCap,
-                command.Pen.DashArray,
-                command.Pen.DashOffset,
-                command.Pen.StrokeTransformMode)
-            {
-                ClipMiterAtLimit = command.Pen.ClipMiterAtLimit,
-                UseWpfJoinSemantics = command.Pen.UseWpfJoinSemantics
-            };
+            command.Pen = command.Pen.WithBrush(transformedPenBrush!);
         }
     }
 
@@ -6673,21 +6811,7 @@ SceneStateUploadComplete:
             return;
         }
 
-        command.Pen = new Pen(
-            transformedPenBrush!,
-            command.Pen.Thickness,
-            command.Pen.LineJoin,
-            command.Pen.MiterLimit,
-            command.Pen.StartLineCap,
-            command.Pen.EndLineCap,
-            command.Pen.DashCap,
-            command.Pen.DashArray,
-            command.Pen.DashOffset,
-            command.Pen.StrokeTransformMode)
-        {
-            ClipMiterAtLimit = command.Pen.ClipMiterAtLimit,
-            UseWpfJoinSemantics = command.Pen.UseWpfJoinSemantics
-        };
+        command.Pen = command.Pen.WithBrush(transformedPenBrush!);
     }
 
     private static Brush? TransformCommandBrush(Brush? brush, Matrix4x4 inverseCommandTransform)
@@ -9430,21 +9554,12 @@ CompilePathStroke:
 
     private static Pen CreatePenWithThickness(Pen pen, float localThickness)
     {
-        return new Pen(
-            pen.Brush,
-            localThickness,
-            pen.LineJoin,
-            pen.MiterLimit,
-            pen.StartLineCap,
-            pen.EndLineCap,
-            pen.DashCap,
-            pen.DashArray,
-            pen.DashOffset,
-            pen.StrokeTransformMode)
+        if (!pen.IsHairline && MathF.Abs(pen.Thickness - localThickness) <= 1e-6f)
         {
-            ClipMiterAtLimit = pen.ClipMiterAtLimit,
-            UseWpfJoinSemantics = pen.UseWpfJoinSemantics
-        };
+            return pen;
+        }
+
+        return pen.WithThickness(localThickness);
     }
 
     private static int CountStrokeSegmentJoinTriangleBudget(PathFigure figure)
@@ -15588,6 +15703,8 @@ CompilePathStroke:
             }
             _selectedPipelines.Clear();
             _roundedRectanglePaths.Clear();
+            _prewarmPipelineCache?.Dispose();
+            _prewarmPipelineCache = null;
             _pipelineCache.Dispose();
             _compute.Dispose();
             _retainedGlyphPipelineLayoutLease.Dispose();
@@ -16528,12 +16645,10 @@ CompilePathStroke:
         }
     }
 
-    private unsafe bool TryCreateCompiledRenderBundle(
+    private unsafe bool TryCreateCompiledRenderBundles(
         uint renderWidth,
-        uint renderHeight,
-        out RenderBundle* bundle)
+        uint renderHeight)
     {
-        bundle = null;
         if (!Options.EnableCompiledRenderBundles ||
             _context.Api is not IWebGpuRenderBundleApi bundleApi ||
             _drawCalls.Count == 0 ||
@@ -16547,8 +16662,7 @@ CompilePathStroke:
         for (int index = 0; index < _drawCalls.Count; index++)
         {
             var drawCall = _drawCalls[index];
-            if (drawCall.ClipRect.HasValue ||
-                HasMask(drawCall) ||
+            if (HasMask(drawCall) ||
                 drawCall.HasImageEffect ||
                 drawCall.Type is not (
                     DrawCallType.Vector or
@@ -16569,12 +16683,55 @@ CompilePathStroke:
             DepthStencilFormat = TextureFormat.Undefined,
             SampleCount = Options.PrimarySampleCount
         };
-        var encoder = bundleApi.DeviceCreateRenderBundleEncoder(
-            _context.Device,
-            &descriptor);
-        if (encoder == null)
+
+        _compiledRenderBundleBindGroups.Clear();
+        _compiledRenderBundleSegments.Clear();
+
+        RenderBundleEncoder* encoder = null;
+        uint segX = 0, segY = 0, segW = 0, segH = 0;
+        RenderPipeline* segPipeline = null;
+        BindGroup* segBg0 = null;
+        BindGroup* segBg1 = null;
+        BindGroup* segBg2 = null;
+        Silk.NET.WebGPU.Buffer* segVb = null;
+        ulong segVbOffset = 0, segVbSize = 0;
+        Silk.NET.WebGPU.Buffer* segIb = null;
+        int encodedDrawCalls = 0;
+
+        bool FinishCurrentSegment()
         {
-            return false;
+            if (encoder == null)
+            {
+                return true;
+            }
+
+            var currentEncoder = encoder;
+            encoder = null;
+            RenderBundle* finished;
+            var bundleDescriptor = new RenderBundleDescriptor();
+            try
+            {
+                finished = bundleApi.RenderBundleEncoderFinish(
+                    currentEncoder,
+                    &bundleDescriptor);
+            }
+            finally
+            {
+                bundleApi.RenderBundleEncoderRelease(currentEncoder);
+            }
+
+            if (finished == null)
+            {
+                return false;
+            }
+
+            _compiledRenderBundleSegments.Add(new CompiledRenderBundleSegment(
+                segX,
+                segY,
+                segW,
+                segH,
+                (IntPtr)finished));
+            return true;
         }
 
         try
@@ -16582,32 +16739,92 @@ CompilePathStroke:
             for (int index = 0; index < _drawCalls.Count; index++)
             {
                 var drawCall = _drawCalls[index];
+                if (!TryResolveDrawCallScissor(
+                        drawCall,
+                        useRenderTargetViewport: true,
+                        out uint sx,
+                        out uint sy,
+                        out uint sw,
+                        out uint sh))
+                {
+                    continue;
+                }
+
+                if (encoder != null &&
+                    (sx != segX || sy != segY || sw != segW || sh != segH))
+                {
+                    if (!FinishCurrentSegment())
+                    {
+                        ReleaseCompiledRenderBundle();
+                        return false;
+                    }
+                }
+
+                if (encoder == null)
+                {
+                    encoder = bundleApi.DeviceCreateRenderBundleEncoder(
+                        _context.Device,
+                        &descriptor);
+                    if (encoder == null)
+                    {
+                        ReleaseCompiledRenderBundle();
+                        return false;
+                    }
+
+                    segX = sx;
+                    segY = sy;
+                    segW = sw;
+                    segH = sh;
+                    segPipeline = null;
+                    segBg0 = null;
+                    segBg1 = null;
+                    segBg2 = null;
+                    segVb = null;
+                    segVbOffset = 0;
+                    segVbSize = 0;
+                    segIb = null;
+                }
+
                 if (drawCall.Type == DrawCallType.Vector)
                 {
-                    bundleApi.RenderBundleEncoderSetPipeline(
-                        encoder,
-                        GetVectorPipeline(
-                            drawCall,
-                            isOffscreen: false,
-                            hasMask: false));
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 0, _vectorUniformBindGroup, 0, null);
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 1, _pathAtlasBindGroup, 0, null);
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 2, _dummyMaskBindGroup, 0, null);
-                    bundleApi.RenderBundleEncoderSetVertexBuffer(
-                        encoder,
-                        0,
-                        _vectorVertexBuffer.BufferPtr,
-                        0,
-                        _vectorVertexBuffer.Size);
-                    bundleApi.RenderBundleEncoderSetIndexBuffer(
-                        encoder,
-                        _vectorIndexBuffer.BufferPtr,
-                        IndexFormat.Uint32,
-                        0,
-                        _vectorIndexBuffer.Size);
+                    var pipeline = GetVectorPipeline(
+                        drawCall,
+                        isOffscreen: false,
+                        hasMask: false);
+                    if (segPipeline != pipeline)
+                    {
+                        bundleApi.RenderBundleEncoderSetPipeline(encoder, pipeline);
+                        segPipeline = pipeline;
+                    }
+                    if (segBg0 != _vectorUniformBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 0, _vectorUniformBindGroup, 0, null);
+                        segBg0 = _vectorUniformBindGroup;
+                    }
+                    if (segBg1 != _pathAtlasBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 1, _pathAtlasBindGroup, 0, null);
+                        segBg1 = _pathAtlasBindGroup;
+                    }
+                    if (segBg2 != _dummyMaskBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 2, _dummyMaskBindGroup, 0, null);
+                        segBg2 = _dummyMaskBindGroup;
+                    }
+                    var vb = _vectorVertexBuffer.BufferPtr;
+                    if (segVb != vb || segVbOffset != 0 || segVbSize != _vectorVertexBuffer.Size)
+                    {
+                        bundleApi.RenderBundleEncoderSetVertexBuffer(encoder, 0, vb, 0, _vectorVertexBuffer.Size);
+                        segVb = vb;
+                        segVbOffset = 0;
+                        segVbSize = _vectorVertexBuffer.Size;
+                    }
+                    var ib = _vectorIndexBuffer.BufferPtr;
+                    if (segIb != ib)
+                    {
+                        bundleApi.RenderBundleEncoderSetIndexBuffer(encoder, ib, IndexFormat.Uint32, 0, _vectorIndexBuffer.Size);
+                        segIb = ib;
+                    }
                     bundleApi.RenderBundleEncoderDrawIndexed(
                         encoder,
                         drawCall.IndexCount,
@@ -16615,53 +16832,72 @@ CompilePathStroke:
                         drawCall.IndexStart,
                         0,
                         0);
+                    encodedDrawCalls++;
                 }
                 else if (drawCall.Type == DrawCallType.Text)
                 {
-                    bundleApi.RenderBundleEncoderSetPipeline(
-                        encoder,
-                        GetPipeline(
-                            DrawCallType.Text,
-                            drawCall.BlendMode,
-                            isOffscreen: false,
-                            hasMask: false));
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 0, _textUniformBindGroup, 0, null);
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 1, _atlasBindGroup, 0, null);
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 2, _dummyMaskBindGroup, 0, null);
-                    var textVertexOffset =
-                        (ulong)drawCall.IndexStart * GlyphInstanceStride;
-                    var textVertexSize =
-                        (ulong)drawCall.IndexCount * GlyphInstanceStride;
-                    bundleApi.RenderBundleEncoderSetVertexBuffer(
-                        encoder,
-                        0,
-                        _textVertexBuffer.BufferPtr,
-                        textVertexOffset,
-                        textVertexSize);
+                    var pipeline = GetPipeline(
+                        DrawCallType.Text,
+                        drawCall.BlendMode,
+                        isOffscreen: false,
+                        hasMask: false);
+                    if (segPipeline != pipeline)
+                    {
+                        bundleApi.RenderBundleEncoderSetPipeline(encoder, pipeline);
+                        segPipeline = pipeline;
+                    }
+                    if (segBg0 != _textUniformBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 0, _textUniformBindGroup, 0, null);
+                        segBg0 = _textUniformBindGroup;
+                    }
+                    if (segBg1 != _atlasBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 1, _atlasBindGroup, 0, null);
+                        segBg1 = _atlasBindGroup;
+                    }
+                    if (segBg2 != _dummyMaskBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 2, _dummyMaskBindGroup, 0, null);
+                        segBg2 = _dummyMaskBindGroup;
+                    }
+                    var vb = _textVertexBuffer.BufferPtr;
+                    var textVertexOffset = (ulong)drawCall.IndexStart * GlyphInstanceStride;
+                    var textVertexSize = (ulong)drawCall.IndexCount * GlyphInstanceStride;
+                    if (segVb != vb || segVbOffset != textVertexOffset || segVbSize != textVertexSize)
+                    {
+                        bundleApi.RenderBundleEncoderSetVertexBuffer(encoder, 0, vb, textVertexOffset, textVertexSize);
+                        segVb = vb;
+                        segVbOffset = textVertexOffset;
+                        segVbSize = textVertexSize;
+                    }
                     bundleApi.RenderBundleEncoderDraw(
                         encoder,
                         6,
                         drawCall.IndexCount,
                         0,
                         0);
+                    encodedDrawCalls++;
                 }
                 else
                 {
                     var texture = drawCall.Texture!;
-                    bundleApi.RenderBundleEncoderSetPipeline(
-                        encoder,
-                        GetPipeline(
-                            DrawCallType.Texture,
-                            drawCall.BlendMode,
-                            isOffscreen: false,
-                            textureAlphaMode:
-                                drawCall.TextureAlphaMode,
-                            hasMask: false));
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 0, _textureUniformBindGroup, 0, null);
+                    var pipeline = GetPipeline(
+                        DrawCallType.Texture,
+                        drawCall.BlendMode,
+                        isOffscreen: false,
+                        textureAlphaMode: drawCall.TextureAlphaMode,
+                        hasMask: false);
+                    if (segPipeline != pipeline)
+                    {
+                        bundleApi.RenderBundleEncoderSetPipeline(encoder, pipeline);
+                        segPipeline = pipeline;
+                    }
+                    if (segBg0 != _textureUniformBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 0, _textureUniformBindGroup, 0, null);
+                        segBg0 = _textureUniformBindGroup;
+                    }
                     var cachedBindGroup =
                         GetOrCreatePersistentTextureBindGroup(
                             texture,
@@ -16671,26 +16907,32 @@ CompilePathStroke:
                             drawCall.TextureAddressModeU,
                             drawCall.TextureAddressModeV,
                             _textureBindGroupLayout);
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder,
-                        1,
-                        (BindGroup*)cachedBindGroup.BindGroupPtr,
-                        0,
-                        null);
-                    bundleApi.RenderBundleEncoderSetBindGroup(
-                        encoder, 2, _dummyMaskBindGroup, 0, null);
-                    bundleApi.RenderBundleEncoderSetVertexBuffer(
-                        encoder,
-                        0,
-                        _textureVertexBuffer.BufferPtr,
-                        0,
-                        _textureVertexBuffer.Size);
-                    bundleApi.RenderBundleEncoderSetIndexBuffer(
-                        encoder,
-                        _textureIndexBuffer.BufferPtr,
-                        IndexFormat.Uint32,
-                        0,
-                        _textureIndexBuffer.Size);
+                    _compiledRenderBundleBindGroups.Add(cachedBindGroup);
+                    var bg1 = (BindGroup*)cachedBindGroup.BindGroupPtr;
+                    if (segBg1 != bg1)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 1, bg1, 0, null);
+                        segBg1 = bg1;
+                    }
+                    if (segBg2 != _dummyMaskBindGroup)
+                    {
+                        bundleApi.RenderBundleEncoderSetBindGroup(encoder, 2, _dummyMaskBindGroup, 0, null);
+                        segBg2 = _dummyMaskBindGroup;
+                    }
+                    var vb = _textureVertexBuffer.BufferPtr;
+                    if (segVb != vb || segVbOffset != 0 || segVbSize != _textureVertexBuffer.Size)
+                    {
+                        bundleApi.RenderBundleEncoderSetVertexBuffer(encoder, 0, vb, 0, _textureVertexBuffer.Size);
+                        segVb = vb;
+                        segVbOffset = 0;
+                        segVbSize = _textureVertexBuffer.Size;
+                    }
+                    var ib = _textureIndexBuffer.BufferPtr;
+                    if (segIb != ib)
+                    {
+                        bundleApi.RenderBundleEncoderSetIndexBuffer(encoder, ib, IndexFormat.Uint32, 0, _textureIndexBuffer.Size);
+                        segIb = ib;
+                    }
                     bundleApi.RenderBundleEncoderDrawIndexed(
                         encoder,
                         drawCall.IndexCount,
@@ -16698,19 +16940,63 @@ CompilePathStroke:
                         drawCall.IndexStart,
                         0,
                         0);
+                    encodedDrawCalls++;
                 }
             }
 
-            var bundleDescriptor = new RenderBundleDescriptor();
-            bundle = bundleApi.RenderBundleEncoderFinish(
-                encoder,
-                &bundleDescriptor);
-            return bundle != null;
+            if (!FinishCurrentSegment() || _compiledRenderBundleSegments.Count == 0)
+            {
+                ReleaseCompiledRenderBundle();
+                return false;
+            }
+
+            _compiledRenderBundleDrawCallCount = encodedDrawCalls;
+            return true;
         }
-        finally
+        catch
         {
-            bundleApi.RenderBundleEncoderRelease(encoder);
+            if (encoder != null)
+            {
+                bundleApi.RenderBundleEncoderRelease(encoder);
+            }
+            ReleaseCompiledRenderBundle();
+            throw;
         }
+    }
+
+    private bool TryResolveDrawCallScissor(
+        CompositorDrawCall dc,
+        bool useRenderTargetViewport,
+        out uint sx,
+        out uint sy,
+        out uint sw,
+        out uint sh)
+    {
+        uint viewportX = useRenderTargetViewport ? CurrentCanvasPixelXUInt : 0u;
+        uint viewportY = useRenderTargetViewport ? CurrentCanvasPixelYUInt : 0u;
+        uint targetWidth = CurrentCanvasPixelWidthUInt;
+        uint targetHeight = CurrentCanvasPixelHeightUInt;
+
+        if (dc.ClipRect.HasValue)
+        {
+            return TryComputeScissorRect(
+                dc.ClipRect.Value,
+                _currentDpiScale,
+                viewportX,
+                viewportY,
+                targetWidth,
+                targetHeight,
+                out sx,
+                out sy,
+                out sw,
+                out sh);
+        }
+
+        sx = viewportX;
+        sy = viewportY;
+        sw = targetWidth;
+        sh = targetHeight;
+        return sw > 0 && sh > 0;
     }
 
     private unsafe bool ApplyDrawCallScissor(
@@ -21150,15 +21436,25 @@ CompilePathStroke:
 
     private void ReleaseCompiledRenderBundle()
     {
-        if (_compiledRenderBundle == null)
+        _compiledRenderBundleBindGroups.Clear();
+        if (_compiledRenderBundleSegments.Count == 0)
         {
             _compiledRenderBundleDrawCallCount = 0;
             return;
         }
 
-        ((IWebGpuRenderBundleApi)_context.Api)
-            .RenderBundleRelease(_compiledRenderBundle);
-        _compiledRenderBundle = null;
+        if (_context.Api is IWebGpuRenderBundleApi bundleApi)
+        {
+            for (int i = 0; i < _compiledRenderBundleSegments.Count; i++)
+            {
+                var ptr = (RenderBundle*)_compiledRenderBundleSegments[i].BundlePtr;
+                if (ptr != null)
+                {
+                    bundleApi.RenderBundleRelease(ptr);
+                }
+            }
+        }
+        _compiledRenderBundleSegments.Clear();
         _compiledRenderBundleDrawCallCount = 0;
     }
 
@@ -21362,7 +21658,24 @@ CompilePathStroke:
             return (RenderPipeline*)selectedPipeline;
         }
 
-        var shaderModule = _pipelineCache.GetOrCreateShader(
+        var pipeline = CreateSolidRectPipelineCore(
+            _pipelineCache,
+            blendMode,
+            isOffscreen,
+            overrideFormat,
+            hasMask);
+        _selectedPipelines[selectionKey] = (nint)pipeline;
+        return pipeline;
+    }
+
+    private RenderPipeline* CreateSolidRectPipelineCore(
+        RenderPipelineCache pipelineCache,
+        GpuBlendMode blendMode,
+        bool isOffscreen,
+        TextureFormat? overrideFormat,
+        bool hasMask)
+    {
+        var shaderModule = pipelineCache.GetOrCreateShader(
             "Vector",
             Shaders.VectorShader,
             "VectorShader");
@@ -21398,7 +21711,7 @@ CompilePathStroke:
                 hasMask);
             string targetKey = overrideFormat.HasValue ? $"_{overrideFormat.Value}" : string.Empty;
             string pipelineKey = $"SolidRect_{(isOffscreen ? "Offscreen_" : string.Empty)}{blendMode}{targetKey}_{fragmentEntryPoint}";
-            var pipeline = _pipelineCache.GetOrCreateRenderPipeline(
+            return pipelineCache.GetOrCreateRenderPipeline(
                 pipelineKey,
                 shaderModule,
                 layouts,
@@ -21415,8 +21728,6 @@ CompilePathStroke:
                     DrawCallType.Vector,
                     blendMode,
                     GpuTextureAlphaMode.Straight, writesOpacityMask));
-            _selectedPipelines[selectionKey] = (nint)pipeline;
-            return pipeline;
         }
     }
 
@@ -21453,7 +21764,41 @@ CompilePathStroke:
             return (RenderPipeline*)selectedPipeline;
         }
 
-        var shaderModule = _pipelineCache.GetOrCreateShader(
+        var pipeline = CreateSolidRoundedPipelineCore(
+            _pipelineCache,
+            blendMode,
+            isOffscreen,
+            overrideFormat,
+            hasMask);
+        if (!overrideFormat.HasValue &&
+            blendMode == GpuBlendMode.SrcOver &&
+            !hasMask)
+        {
+            if (isOffscreen)
+            {
+                _solidRoundedPipelineOffscreen = pipeline;
+            }
+            else
+            {
+                _solidRoundedPipeline = pipeline;
+            }
+        }
+        else
+        {
+            _selectedPipelines[selectionKey] = (nint)pipeline;
+        }
+
+        return pipeline;
+    }
+
+    private RenderPipeline* CreateSolidRoundedPipelineCore(
+        RenderPipelineCache pipelineCache,
+        GpuBlendMode blendMode,
+        bool isOffscreen,
+        TextureFormat? overrideFormat,
+        bool hasMask)
+    {
+        var shaderModule = pipelineCache.GetOrCreateShader(
             "Vector",
             Shaders.VectorShader,
             "VectorShader");
@@ -21489,7 +21834,7 @@ CompilePathStroke:
                 hasMask);
             string targetKey = overrideFormat.HasValue ? $"_{overrideFormat.Value}" : string.Empty;
             string pipelineKey = $"SolidRounded_{(isOffscreen ? "Offscreen_" : string.Empty)}{blendMode}{targetKey}_{fragmentEntryPoint}";
-            var pipeline = _pipelineCache.GetOrCreateRenderPipeline(
+            return pipelineCache.GetOrCreateRenderPipeline(
                 pipelineKey,
                 shaderModule,
                 layouts,
@@ -21506,25 +21851,6 @@ CompilePathStroke:
                     DrawCallType.Vector,
                     blendMode,
                     GpuTextureAlphaMode.Straight, writesOpacityMask));
-            if (!overrideFormat.HasValue &&
-                blendMode == GpuBlendMode.SrcOver &&
-                !hasMask)
-            {
-                if (isOffscreen)
-                {
-                    _solidRoundedPipelineOffscreen = pipeline;
-                }
-                else
-                {
-                    _solidRoundedPipeline = pipeline;
-                }
-            }
-            else
-            {
-                _selectedPipelines[selectionKey] = (nint)pipeline;
-            }
-
-            return pipeline;
         }
     }
 
@@ -21604,6 +21930,128 @@ CompilePathStroke:
         return pipeline;
     }
 
+    public const int OffscreenEffectWarmupStepCount = 8;
+
+    /// <summary>
+    /// Precompiles all common offscreen effect and drop-shadow pipelines into the device-wide
+    /// pipeline cache so first-open shadowed popups and menus avoid synchronous shader stalls.
+    /// </summary>
+    public void PrewarmOffscreenEffectPipelines()
+    {
+        for (int step = 0; step < OffscreenEffectWarmupStepCount; step++)
+        {
+            if (!TryPrewarmOffscreenEffectPipelineStep(step))
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Precompiles a single offscreen effect / shadow pipeline step under <see cref="WgpuContext.RenderLock"/>
+    /// into a private warmup <see cref="RenderPipelineCache"/> (backed by the shared device resource domain),
+    /// allowing callers to interleave background warmup with live UI frames safely.
+    /// </summary>
+    public bool TryPrewarmOffscreenEffectPipelineStep(int step)
+    {
+        if (step < 0 || step >= OffscreenEffectWarmupStepCount)
+        {
+            return false;
+        }
+
+        lock (_context.RenderLock)
+        {
+            if (_isDisposed || _context.IsDisposed || _context.IsDeviceLost || _context.Device == null)
+            {
+                return false;
+            }
+
+            var cache = _prewarmPipelineCache ??= new RenderPipelineCache(_context);
+            switch (step)
+            {
+                case 0:
+                    if (RequiresSeparateOffscreenPipeline(true, DrawCallType.Vector))
+                    {
+                        _ = CreatePipelineCore(
+                            cache,
+                            DrawCallType.Vector,
+                            GpuBlendMode.SrcOver,
+                            isOffscreen: true,
+                            overrideFormat: null,
+                            textureAlphaMode: GpuTextureAlphaMode.Premultiplied,
+                            hasMask: false);
+                    }
+                    return true;
+                case 1:
+                    if (RequiresSeparateOffscreenPipeline(true, DrawCallType.Vector))
+                    {
+                        _ = CreateSolidRectPipelineCore(
+                            cache,
+                            GpuBlendMode.SrcOver,
+                            isOffscreen: true,
+                            overrideFormat: null,
+                            hasMask: false);
+                    }
+                    return true;
+                case 2:
+                    if (RequiresSeparateOffscreenPipeline(true, DrawCallType.Vector))
+                    {
+                        _ = CreateSolidRoundedPipelineCore(
+                            cache,
+                            GpuBlendMode.SrcOver,
+                            isOffscreen: true,
+                            overrideFormat: null,
+                            hasMask: false);
+                    }
+                    return true;
+                case 3:
+                    if (RequiresSeparateOffscreenPipeline(true, DrawCallType.Text))
+                    {
+                        _ = CreatePipelineCore(
+                            cache,
+                            DrawCallType.Text,
+                            GpuBlendMode.SrcOver,
+                            isOffscreen: true,
+                            overrideFormat: null,
+                            textureAlphaMode: GpuTextureAlphaMode.Premultiplied,
+                            hasMask: false);
+                    }
+                    return true;
+                case 4:
+                    _ = CreatePipelineCore(
+                        cache,
+                        DrawCallType.Texture,
+                        GpuBlendMode.SrcOver,
+                        isOffscreen: false,
+                        overrideFormat: null,
+                        textureAlphaMode: GpuTextureAlphaMode.Premultiplied,
+                        hasMask: false);
+                    return true;
+                case 5:
+                    if (RequiresSeparateOffscreenPipeline(true, DrawCallType.Texture))
+                    {
+                        _ = CreatePipelineCore(
+                            cache,
+                            DrawCallType.Texture,
+                            GpuBlendMode.SrcOver,
+                            isOffscreen: true,
+                            overrideFormat: null,
+                            textureAlphaMode: GpuTextureAlphaMode.Premultiplied,
+                            hasMask: false);
+                    }
+                    return true;
+                case 6:
+                    ComputeAccelerator.PrewarmShadowBlurPipeline(cache, vertical: false);
+                    return true;
+                case 7:
+                    ComputeAccelerator.PrewarmShadowBlurPipeline(cache, vertical: true);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+    }
+
     private RenderPipeline* CreatePipeline(
         DrawCallType type,
         GpuBlendMode blendMode,
@@ -21612,8 +22060,6 @@ CompilePathStroke:
         GpuTextureAlphaMode textureAlphaMode,
         bool hasMask)
     {
-        uint sampleCount = isOffscreen ? 1u : Options.PrimarySampleCount;
-
         if (type == DrawCallType.HintedGlyphPaint)
             return CreateHintedGlyphPaintPipeline(blendMode, isOffscreen, overrideFormat, textureAlphaMode, hasMask);
 
@@ -21655,10 +22101,31 @@ CompilePathStroke:
             }
         }
 
+        return CreatePipelineCore(
+            _pipelineCache,
+            type,
+            blendMode,
+            isOffscreen,
+            overrideFormat,
+            textureAlphaMode,
+            hasMask);
+    }
+
+    private RenderPipeline* CreatePipelineCore(
+        RenderPipelineCache pipelineCache,
+        DrawCallType type,
+        GpuBlendMode blendMode,
+        bool isOffscreen,
+        TextureFormat? overrideFormat,
+        GpuTextureAlphaMode textureAlphaMode,
+        bool hasMask)
+    {
+        uint sampleCount = isOffscreen ? 1u : Options.PrimarySampleCount;
+
         if (type == DrawCallType.Text)
         {
             string textBaseName = isOffscreen ? "Text_Offscreen" : "Text";
-            var textShaderModule = _pipelineCache.GetOrCreateShader("Text", Shaders.TextShader, "TextShader");
+            var textShaderModule = pipelineCache.GetOrCreateShader("Text", Shaders.TextShader, "TextShader");
             var textPipelineLayout = isOffscreen ? _textPipelineLayoutOffscreen : _textPipelineLayout;
 
             Span<VertexAttribute> textAttrs = stackalloc VertexAttribute[8];
@@ -21696,7 +22163,7 @@ CompilePathStroke:
                     ? $"{textBaseName}_{blendMode}_{overrideFormat.Value}{textFragmentKey}"
                     : $"{textBaseName}_{blendMode}{textFragmentKey}";
 
-                return _pipelineCache.GetOrCreateRenderPipeline(
+                return pipelineCache.GetOrCreateRenderPipeline(
                     textPipelineKey,
                     textShaderModule,
                     textVertexLayouts,
@@ -21720,13 +22187,13 @@ CompilePathStroke:
         if (type == DrawCallType.Vector)
         {
             baseName = isOffscreen ? "Vector_Offscreen" : "Vector";
-            shaderModule = _pipelineCache.GetOrCreateShader("Vector", Shaders.VectorShader, "VectorShader");
+            shaderModule = pipelineCache.GetOrCreateShader("Vector", Shaders.VectorShader, "VectorShader");
             pipelineLayout = isOffscreen ? _vectorPipelineLayoutOffscreen : _vectorPipelineLayout;
         }
         else if (type == DrawCallType.Texture)
         {
             baseName = isOffscreen ? "Texture_Offscreen" : "Texture";
-            shaderModule = _pipelineCache.GetOrCreateShader("Texture", Shaders.TextureShader, "TextureShader");
+            shaderModule = pipelineCache.GetOrCreateShader("Texture", Shaders.TextureShader, "TextureShader");
             pipelineLayout = isOffscreen ? _texturePipelineLayoutOffscreen : _texturePipelineLayout;
         }
         else
@@ -21769,7 +22236,7 @@ CompilePathStroke:
                 ? $"{baseName}_{blendMode}_{overrideFormat.Value}{alphaModeKey}{fragmentKey}"
                 : $"{baseName}_{blendMode}{alphaModeKey}{fragmentKey}";
 
-            return _pipelineCache.GetOrCreateRenderPipeline(
+            return pipelineCache.GetOrCreateRenderPipeline(
                 pipelineKey,
                 shaderModule,
                 vertexLayouts,
