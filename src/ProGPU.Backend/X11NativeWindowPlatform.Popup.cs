@@ -21,6 +21,27 @@ internal sealed unsafe partial class X11NativeWindowPlatform
         catch (EntryPointNotFoundException) { return false; }
     }
 
+    /// <summary>EWMH: a zero _NET_WM_USER_TIME on a window being mapped asks the
+    /// window manager not to focus it. Best effort; unmanaged windows ignore it.</summary>
+    internal static bool TrySuppressFocusOnMap(nint display, nuint window)
+    {
+        if (display == 0 || window == 0) return false;
+        nuint property = XInternAtom(display, "_NET_WM_USER_TIME", false);
+        if (property == 0) return false;
+        nuint never = 0;
+        _ = XChangeProperty(display, window, property, XaCardinal, 32, PropModeReplace, (byte*)&never, 1);
+        return true;
+    }
+
+    /// <summary>Drops the hint once mapped so a later activating show is focused
+    /// normally. While the map request is still pending the hint must stay.</summary>
+    internal static void RestoreFocusOnMap(nint display, nuint window)
+    {
+        if (XGetWindowAttributes(display, window, out var state) == 0 || state.MapState == 0) return;
+        _ = XDeleteProperty(display, window, XInternAtom(display, "_NET_WM_USER_TIME", false));
+        _ = XFlush(display);
+    }
+
     private struct PopupOperations(nint display, nuint owner, nuint popup) : IX11PopupOperations
     {
         private nuint _root, _type, _dropdown, _menu;

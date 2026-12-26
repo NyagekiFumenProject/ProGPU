@@ -181,12 +181,18 @@ public static class NativePopupWindow
             throw new PlatformNotSupportedException("The window provider has no nonactivating visibility contract.");
         var glfw = Silk.NET.GLFW.GlfwProvider.GLFW.Value;
         bool previous = glfw.GetWindowAttrib(native, Silk.NET.GLFW.WindowAttributeGetter.FocusOnShow);
+        // GLFW's FocusOnShow only stops GLFW itself from requesting focus. An X11
+        // window manager still focuses newly mapped windows on its own policy.
+        NativeWindowHandle handle = GlfwNativeWindowPlatform.ResolveWindowHandle(popup);
+        bool x11FocusSuppressed = false;
         Exception? failure = null;
         try
         {
             glfw.SetWindowAttrib(native, Silk.NET.GLFW.WindowAttributeSetter.FocusOnShow, false);
             if (glfw.GetWindowAttrib(native, Silk.NET.GLFW.WindowAttributeGetter.FocusOnShow))
                 throw new PlatformNotSupportedException("The native host rejected nonactivating visibility.");
+            if (handle.Kind == NativeWindowKind.X11 && !popup.IsVisible)
+                x11FocusSuppressed = X11NativeWindowPlatform.TrySuppressFocusOnMap(handle.Display, (nuint)handle.Handle);
             popup.IsVisible = true;
         }
         catch (Exception exception) { failure = exception; throw; }
@@ -195,7 +201,11 @@ public static class NativePopupWindow
             try
             {
                 if (popup.IsInitialized && popup.Native?.Glfw == (nint)native)
+                {
                     glfw.SetWindowAttrib(native, Silk.NET.GLFW.WindowAttributeSetter.FocusOnShow, previous);
+                    if (x11FocusSuppressed)
+                        X11NativeWindowPlatform.RestoreFocusOnMap(handle.Display, (nuint)handle.Handle);
+                }
             }
             catch (Exception cleanup) when (failure is not null)
             {
